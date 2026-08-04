@@ -6,6 +6,13 @@ final class IPFSGateway {
     var gatewayBaseURL: String
     private let session: URLSession
 
+    /// The station layer, used to serve content from the user's OWN stations
+    /// before any public gateway is asked. Weak and observation-ignored because
+    /// `CipherAPIClient` already holds this gateway (for IPNS endpoint recovery);
+    /// a strong pair would keep both alive for the life of the process, and
+    /// nothing in the UI observes it.
+    @ObservationIgnored weak var stationContent: CipherAPIClient?
+
     init(gatewayBaseURL: String? = nil) {
         self.gatewayBaseURL = gatewayBaseURL
             ?? UserDefaults.standard.string(forKey: Constants.gatewayURLKey)
@@ -23,21 +30,45 @@ final class IPFSGateway {
         .cannotFindHost, .dnsLookupFailed, .badServerResponse,
     ]
 
-    /// Fetch raw bytes from IPFS by CID, trying each gateway and retrying a
-    /// dropped connection.
+    /// Fetch raw bytes for a CID, preferring the station that published it and
+    /// falling back to public gateways.
     ///
     /// This is the path post media takes (`PostDecryptor`), which is where the
     /// biggest payloads in the app live. It used to be a single request to a
     /// single gateway with no retry and no fallback, so one dropped connection —
     /// the ordinary fate of a large transfer on mobile — reached the user as
-    /// URLSession's raw "The network connection was lost." The multi-gateway
-    /// fallback already existed in this file, but only IPNS resolution used it.
+    /// URLSession's raw "The network connection was lost." Retry and multi-gateway
+    /// fallback fixed the small cases but not the real one, because every gateway
+    /// ends at the same cold origin: a public gateway does not HAVE the user's
+    /// content, it has to pull the blocks from the station over bitswap, and for a
+    /// thinly-peered station that reproducibly gives up part-way through a large
+    /// body.
     ///
-    /// Ordering is deliberate: the configured gateway first (the user's choice,
-    /// possibly a faster and more private LAN node), then public ones.
-    /// Duplicates are dropped so a user who configured ipfs.io does not get three
-    /// attempts at the same host.
-    func fetch(cid: String) async throws -> Data {
+    /// So the order now starts one step earlier. `publishedBy` names the station
+    /// that published the cid; when that is a station this device is PAIRED to,
+    /// the bytes are already pinned there and one authenticated hop fetches them
+    /// with no DHT and no third party. Everything else is unchanged and still
+    /// needed: content on stations the user only FOLLOWS has no station of ours to
+    /// ask, and our own station can be asleep, moved, or off the network.
+    ///
+    /// Gateway ordering below is as it was: the configured gateway first (the
+    /// user's choice, possibly a faster and more private LAN node), then public
+    /// ones, with duplicates dropped so a user who configured ipfs.io does not get
+    /// three attempts at the same host.
+    func fetch(cid: String, publishedBy stationUid: String? = nil) async throws -> Data {
+        if let stationUid, let station = stationContent {
+            do {
+                return try await station.fetchContent(cid: cid, fromStationUid: stationUid)
+            } catch {
+                // Every failure here means the same thing to us — ask a gateway.
+                // Notably we do NOT try to re-resolve a stale endpoint: the
+                // station's own IPNS recovery already runs on the authenticated
+                // calls the feed makes anyway, and a second recovery path racing
+                // it would just write the same field twice.
+                print("[CipherFrame] station \(stationUid) could not serve \(cid) (\(error.localizedDescription)) — falling back to gateways")
+            }
+        }
+
         var gateways: [String] = []
         for g in [normalizedGatewayURL(), "https://dweb.link/ipfs/", "https://ipfs.io/ipfs/"]
         where !gateways.contains(g) {
@@ -85,9 +116,10 @@ final class IPFSGateway {
         throw lastError ?? APIError.ipfsError("Failed to fetch CID \(cid) from any gateway")
     }
 
-    /// Fetch and decode JSON from IPFS by CID
-    func fetchJSON<T: Decodable>(cid: String, as type: T.Type) async throws -> T {
-        let data = try await fetch(cid: cid)
+    /// Fetch and decode JSON by CID. `publishedBy` has the same meaning as in
+    /// `fetch(cid:publishedBy:)` — name the publishing station and it is asked first.
+    func fetchJSON<T: Decodable>(cid: String, as type: T.Type, publishedBy stationUid: String? = nil) async throws -> T {
+        let data = try await fetch(cid: cid, publishedBy: stationUid)
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {

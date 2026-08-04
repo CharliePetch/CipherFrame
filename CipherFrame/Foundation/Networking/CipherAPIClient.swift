@@ -327,6 +327,81 @@ final class CipherAPIClient {
         return try decode(InboxResponse.self, from: data)
     }
 
+    // MARK: - Content (owner-only)
+
+    /// Fetch the raw bytes behind a CID from ONE named paired station.
+    ///
+    /// Why this exists: public gateways do not have the user's content, so asking
+    /// one for a freshly-published CID makes it go find the blocks over bitswap
+    /// from a station that may be thinly peered. For large blobs that reliably
+    /// dies mid-body — measured against the live station, a 19 MB post CID
+    /// returned HTTP 200 and then stopped after ~230 KB on three consecutive
+    /// attempts, which reaches the user as "The network connection was lost."
+    /// The station already has the content pinned. One authenticated hop to it
+    /// needs no DHT, no bitswap, and no third party.
+    ///
+    /// `stationUid` names the station that PUBLISHED the cid, and everything here
+    /// is read from that station's own record: its endpoint and its device
+    /// keypair come from the same `station(uid:)` lookup, so they cannot drift
+    /// apart. Deliberately NOT `credentialStore.credentials` — that is whichever
+    /// station is currently active, and signing station A's request with station
+    /// B's key is a request station A will (correctly) reject.
+    ///
+    /// Throws rather than falling back: the caller (`IPFSGateway.fetch`) owns the
+    /// gateway fallback, so every failure here just means "ask a gateway".
+    func fetchContent(cid: String, fromStationUid stationUid: String) async throws -> Data {
+        guard let credentials = credentialStore.station(uid: stationUid) else {
+            throw APIError.notPaired
+        }
+        // The cid is interpolated into the path we SIGN and the path we SEND, so
+        // anything that could alter the path (a slash, a query, an escape) would
+        // either break the signature or address a different route. Real CIDs are
+        // base58/base32 — plain ASCII alphanumerics — so refuse the rest here and
+        // let the caller fall back to a gateway.
+        guard !cid.isEmpty, cid.count <= 128,
+              cid.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            throw APIError.invalidURL
+        }
+
+        let path = "/content/" + cid
+        let endpoint = credentials.stationEndpoint
+
+        // Headers are rebuilt per attempt on purpose: the station remembers
+        // nonces and rejects a repeat, so a retry that reused them would be
+        // turned away as a replay.
+        func attempt() async throws -> Data {
+            let authBuilder = AuthHeaderBuilder(crypto: crypto, credentials: credentials)
+            guard let headers = authBuilder.buildHeaders(method: "GET", path: path, bodyData: Data()) else {
+                throw APIError.authenticationFailed
+            }
+            var request = URLRequest(url: try buildURL(base: endpoint, path: path))
+            request.httpMethod = "GET"
+            request.timeoutInterval = 60
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw APIError.unknown("Invalid response type")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                // 404 means this station does not serve that cid; 401/403 mean it
+                // will not serve it to us. Neither improves on a second ask, and
+                // the caller has gateways to try.
+                throw APIError.httpError(statusCode: http.statusCode, detail: nil)
+            }
+            return data
+        }
+
+        // One retry, and only for the exact failure this path exists to dodge: a
+        // body that died in transit. A timeout or a dead host is answered faster
+        // by a gateway than by waiting here again.
+        do {
+            return try await attempt()
+        } catch let error as URLError where error.code == .networkConnectionLost {
+            return try await attempt()
+        }
+    }
+
     // MARK: - Station Admin (owner-only)
 
     /// List follower devices awaiting the owner's approval (the follow-request inbox).

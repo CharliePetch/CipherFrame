@@ -35,7 +35,10 @@ final class MediaStore {
     func image(for item: FeedItem) async -> UIImage? {
         let key = item.id as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
-        guard let data = await decryptor.loadMedia(entry: item.entry, symKey: item.symKey),
+        // `author.uid` is the station whose manifest listed this post — the one
+        // that has the bytes pinned. Passing it lets the fetch skip the gateways
+        // when we are paired to it.
+        guard let data = await decryptor.loadMedia(entry: item.entry, symKey: item.symKey, publishedBy: item.author.uid),
               let img = UIImage(data: data) else { return nil }
         imageCache.setObject(img, forKey: key)
         return img
@@ -47,7 +50,7 @@ final class MediaStore {
         if let url = videoURLs[item.id], FileManager.default.fileExists(atPath: url.path) {
             return url
         }
-        guard let data = await decryptor.loadMedia(entry: item.entry, symKey: item.symKey) else { return nil }
+        guard let data = await decryptor.loadMedia(entry: item.entry, symKey: item.symKey, publishedBy: item.author.uid) else { return nil }
         let url = StationScope.temporaryDirectory(for: stationUid)
             .appendingPathComponent("video_\(item.id).mp4")
         do {

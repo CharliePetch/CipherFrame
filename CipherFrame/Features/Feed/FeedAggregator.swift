@@ -99,7 +99,22 @@ final class FeedAggregator {
             for entry in entries {
                 group.addTask { [weak self] in
                     guard let self else { return nil }
-                    guard let resolved = await self.decryptor.resolve(entry: entry, isOwn: source.isOwn) else {
+                    // The manifest we just read belongs to this profile, so its
+                    // station is the publisher of every cid in it. That is the
+                    // whole ownership question — no CID→station guessing.
+                    //
+                    // For a FOLLOWED station this uid is untrusted: it comes from
+                    // that station's own /profile response, so it can claim to be
+                    // any uid it likes, including ours. The consequence is bounded
+                    // and it fails closed — the endpoint and signing key are looked
+                    // up from the uid in our own credential store, never taken from
+                    // the response, so the worst a liar achieves is making us ask
+                    // OUR station for THEIR cid, which station_owns_cid 404s. Keep
+                    // it that way: the moment anything derives a host or a key from
+                    // a remote-supplied uid, this becomes a real hole.
+                    guard let resolved = await self.decryptor.resolve(entry: entry,
+                                                                      isOwn: source.isOwn,
+                                                                      publishedBy: source.profile.uid) else {
                         return nil   // not addressed to us / undecryptable — skip
                     }
                     return FeedItem(author: author, entry: entry, metadata: resolved.metadata, symKey: resolved.symKey)

@@ -55,6 +55,10 @@ final class AppEnvironment {
         let gateway = IPFSGateway()
         let api = CipherAPIClient(crypto: crypto, credentialStore: store)
         api.ipfsGateway = gateway
+        // …and back the other way, so the gateway can serve a paired station's own
+        // content from that station instead of sending a public gateway off to
+        // find it. Weak on the gateway's side, so this pair does not leak.
+        gateway.stationContent = api
 
         let decryptor = PostDecryptor(api: api, gateway: gateway, crypto: crypto, credentialStore: store)
 
