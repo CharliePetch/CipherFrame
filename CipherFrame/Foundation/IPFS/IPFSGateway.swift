@@ -16,22 +16,73 @@ final class IPFSGateway {
         self.session = URLSession(configuration: config)
     }
 
-    /// Fetch raw bytes from IPFS by CID
+    /// Errors that mean "the network hiccuped", not "this will never work".
+    /// Worth another attempt at the same gateway before failing over.
+    private static let transientCodes: Set<URLError.Code> = [
+        .networkConnectionLost, .timedOut, .cannotConnectToHost,
+        .cannotFindHost, .dnsLookupFailed, .badServerResponse,
+    ]
+
+    /// Fetch raw bytes from IPFS by CID, trying each gateway and retrying a
+    /// dropped connection.
+    ///
+    /// This is the path post media takes (`PostDecryptor`), which is where the
+    /// biggest payloads in the app live. It used to be a single request to a
+    /// single gateway with no retry and no fallback, so one dropped connection —
+    /// the ordinary fate of a large transfer on mobile — reached the user as
+    /// URLSession's raw "The network connection was lost." The multi-gateway
+    /// fallback already existed in this file, but only IPNS resolution used it.
+    ///
+    /// Ordering is deliberate: the configured gateway first (the user's choice,
+    /// possibly a faster and more private LAN node), then public ones.
+    /// Duplicates are dropped so a user who configured ipfs.io does not get three
+    /// attempts at the same host.
     func fetch(cid: String) async throws -> Data {
-        let urlString = normalizedGatewayURL() + cid
-        guard let url = URL(string: urlString) else {
-            throw APIError.ipfsError("Invalid gateway URL: \(urlString)")
+        var gateways: [String] = []
+        for g in [normalizedGatewayURL(), "https://dweb.link/ipfs/", "https://ipfs.io/ipfs/"]
+        where !gateways.contains(g) {
+            gateways.append(g)
         }
 
-        let (data, response) = try await session.data(from: url)
+        var lastError: Error?
 
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw APIError.ipfsError("IPFS fetch failed for CID \(cid): HTTP \(status)")
+        for gateway in gateways {
+            guard let url = URL(string: gateway + cid) else { continue }
+
+            // Two attempts per gateway before failing over: re-asking a gateway
+            // that already has the blocks is much cheaper than sending the next
+            // one off to fetch them from the origin node.
+            for attempt in 0..<2 {
+                do {
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 60
+                    let (data, response) = try await session.data(for: request)
+
+                    guard let http = response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode) else {
+                        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        lastError = APIError.ipfsError("HTTP \(status) from \(gateway)")
+                        break // a status code won't change on retry — try the next gateway
+                    }
+                    return data
+                } catch let error as URLError where error.code == .notConnectedToInternet {
+                    // Genuinely offline. Trying two more gateways just makes the
+                    // user wait longer to be told what they already suspect.
+                    throw error
+                } catch let error as URLError where Self.transientCodes.contains(error.code) {
+                    lastError = error
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        continue
+                    }
+                } catch {
+                    lastError = error
+                    break
+                }
+            }
         }
 
-        return data
+        throw lastError ?? APIError.ipfsError("Failed to fetch CID \(cid) from any gateway")
     }
 
     /// Fetch and decode JSON from IPFS by CID
@@ -180,40 +231,12 @@ final class IPFSGateway {
     }
 
     /// Fetches content by CID, trying multiple gateways.
+    /// Kept as a name because the IPNS paths read better for it, but there is now
+    /// exactly one implementation — `fetch(cid:)`. Two near-identical copies of
+    /// this logic are what let the media path quietly miss out on the retry and
+    /// fallback that resolution already had.
     private func fetchFromAnyGateway(cid: String) async throws -> Data {
-        // Try the configured gateway first, then public ones
-        let gateways = [
-            normalizedGatewayURL(),
-            "https://dweb.link/ipfs/",
-            "https://ipfs.io/ipfs/",
-        ]
-
-        var lastError: Error?
-
-        for gateway in gateways {
-            let urlString = gateway + cid
-            guard let url = URL(string: urlString) else { continue }
-
-            do {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 30
-                let (data, response) = try await session.data(for: request)
-
-                guard let httpResponse = response as? HTTPURLResponse,
-                      (200...299).contains(httpResponse.statusCode) else {
-                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                    lastError = APIError.ipfsError("HTTP \(status) from \(gateway)")
-                    continue
-                }
-
-                return data
-            } catch {
-                lastError = error
-                continue
-            }
-        }
-
-        throw lastError ?? APIError.ipfsError("Failed to fetch CID \(cid) from any gateway")
+        try await fetch(cid: cid)
     }
 
     /// Update the gateway URL and persist to UserDefaults
